@@ -1,0 +1,77 @@
+# Deletes a pull request's branch after the merge, but never a long-lived one.
+#
+# GitHub's own "Automatically delete head branches" would also delete develop
+# after a merge of develop into main, and the Free plan can't protect a branch
+# of a private repository. So private repositories with a develop branch call
+# this instead, and keep that setting off:
+#
+#   on:
+#     pull_request:
+#       types: [closed]
+#   jobs:
+#     delete:
+#       uses: NexPatch/.github/.github/workflows/delete-merged-branch.yml@main
+#       permissions:
+#         contents: write
+#         pull-requests: read
+#
+# It keeps a branch that is long-lived (the list below), that an open pull
+# request still uses, or that got commits after the merge. A deleted branch
+# comes back with "Restore branch" on its pull request.
+name: delete-merged-branch
+
+on:
+  workflow_call:
+
+permissions: {}
+
+jobs:
+  branch:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, build]
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - name: Delete the merged branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REPO_ID: ${{ github.event.repository.node_id }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+          MERGED_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          keep() { echo "::notice::Kept $BRANCH: $1"; exit 0; }
+
+          case "$BRANCH" in
+            "$DEFAULT_BRANCH" | main | master | develop | dev | staging | production | gh-pages | \
+              release | release/* | release-please--* | deploy | deploy/* | nexpatch/*)
+              keep "a long-lived branch" ;;
+          esac
+
+          open=$(gh pr list --state open --base "$BRANCH" --json number --jq length)
+          [ "$open" = 0 ] || keep "an open pull request goes into it"
+          open=$(gh pr list --state open --head "$BRANCH" --json number --jq length)
+          [ "$open" = 0 ] || keep "another open pull request comes from it"
+
+          # shellcheck disable=SC2016 # GraphQL variables, not the shell's
+          sha=$(gh api graphql -f id="$REPO_ID" -f ref="refs/heads/$BRANCH" \
+            -f query='query($id: ID!, $ref: String!) {
+              node(id: $id) { ... on Repository { ref(qualifiedName: $ref) { target { oid } } } } }' \
+            --jq '.data.node.ref.target.oid // ""')
+          [ -n "$sha" ] || { echo "$BRANCH is already gone"; exit 0; }
+          [ "$sha" = "$MERGED_SHA" ] || keep "it has commits that were not merged"
+
+          # beforeOid: GitHub refuses when the branch has moved since the check.
+          # shellcheck disable=SC2016
+          gh api graphql -f id="$REPO_ID" -f ref="refs/heads/$BRANCH" -f sha="$sha" \
+            -f query='mutation($id: ID!, $ref: GitRefname!, $sha: GitObjectID!) {
+              updateRefs(input: {repositoryId: $id, refUpdates: [{name: $ref, beforeOid: $sha,
+                afterOid: "0000000000000000000000000000000000000000"}]}) { clientMutationId } }' > /dev/null
+          echo "Deleted $BRANCH ($sha)"
